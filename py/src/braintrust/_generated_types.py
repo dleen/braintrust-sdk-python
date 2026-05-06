@@ -43,6 +43,10 @@ class AISecret(TypedDict):
     """
     Date of last AI secret update
     """
+    secret_updated_at: NotRequired[str | None]
+    """
+    Date of last update to the encrypted secret value itself
+    """
     org_id: str
     """
     Unique identifier for the organization
@@ -453,10 +457,19 @@ class CodeBundleLocationPosition1(TypedDict):
     index: int
 
 
+class CodeBundleLocationPosition2(TypedDict):
+    type: Literal['classifier']
+    index: int
+
+
 class CodeBundleLocation(TypedDict):
     type: Literal['experiment']
     eval_name: str
-    position: CodeBundleLocationPosition | CodeBundleLocationPosition1
+    position: (
+        CodeBundleLocationPosition
+        | CodeBundleLocationPosition1
+        | CodeBundleLocationPosition2
+    )
 
 
 class CodeBundleLocation1(TypedDict):
@@ -599,6 +612,10 @@ class EnvVar(TypedDict):
     """
     Date of environment variable creation
     """
+    secret_updated_at: NotRequired[str | None]
+    """
+    Date of last update to the encrypted secret value itself
+    """
     used: NotRequired[str | None]
     """
     Date the environment variable was last used
@@ -606,6 +623,10 @@ class EnvVar(TypedDict):
     metadata: NotRequired[Mapping[str, Any] | None]
     """
     Optional metadata associated with the environment variable when managed via the function secrets API
+    """
+    preview_secret: NotRequired[str | None]
+    """
+    Redacted preview of the stored secret value
     """
     secret_type: NotRequired[str | None]
     """
@@ -2304,6 +2325,7 @@ SpanType: TypeAlias = Literal[
     'preprocessor',
     'classifier',
     'review',
+    'replay',
 ]
 """
 Type of the span, for display purposes only
@@ -3358,6 +3380,10 @@ class TopicMapData(TypedDict):
     Mapping from topic_id to topic name
     """
     generation_settings: NotRequired[TopicMapGenerationSettings | None]
+    disable_reconciliation: NotRequired[bool | None]
+    """
+    Whether new topic generation should ignore the previously saved report during reconciliation. Defaults to false when omitted.
+    """
     distance_threshold: NotRequired[float | None]
     """
     Maximum distance to nearest centroid. If exceeded, returns no_match.
