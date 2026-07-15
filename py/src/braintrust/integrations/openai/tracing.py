@@ -29,6 +29,143 @@ X_LEGACY_CACHED_HEADER = "x-cached"
 X_CACHED_HEADER = "x-bt-cached"
 RAW_RESPONSE_HEADER = "x-stainless-raw-response"
 
+# Only record known request options for each OpenAI API surface. In particular,
+# do not log arbitrary transport extensions (extra_headers / extra_body /
+# extra_query) or tool definitions, which may contain API keys and MCP
+# authorization values.
+_CHAT_METADATA_KEYS = (
+    "audio",
+    "frequency_penalty",
+    "function_call",
+    "logit_bias",
+    "logprobs",
+    "max_completion_tokens",
+    "max_tokens",
+    "metadata",
+    "modalities",
+    "model",
+    "moderation",
+    "n",
+    "parallel_tool_calls",
+    "prediction",
+    "presence_penalty",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+    "reasoning_effort",
+    "response_format",
+    "safety_identifier",
+    "seed",
+    "service_tier",
+    "stop",
+    "store",
+    "stream",
+    "stream_options",
+    "temperature",
+    "tool_choice",
+    "top_logprobs",
+    "top_p",
+    "user",
+    "verbosity",
+    "web_search_options",
+)
+_RESPONSES_METADATA_KEYS = (
+    "background",
+    "context_management",
+    "conversation",
+    "include",
+    "instructions",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "model",
+    "moderation",
+    "parallel_tool_calls",
+    "previous_response_id",
+    "prompt",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+    "reasoning",
+    "safety_identifier",
+    "service_tier",
+    "store",
+    "stream",
+    "stream_options",
+    "temperature",
+    "text",
+    "text_format",
+    "tool_choice",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+    "verbosity",
+)
+_EMBEDDINGS_METADATA_KEYS = (
+    "dimensions",
+    "encoding_format",
+    "model",
+    "user",
+)
+_MODERATIONS_METADATA_KEYS = ("model",)
+_SPEECH_METADATA_KEYS = (
+    "instructions",
+    "model",
+    "response_format",
+    "speed",
+    "stream_format",
+    "voice",
+)
+_IMAGES_METADATA_KEYS = (
+    "background",
+    "input_fidelity",
+    "model",
+    "moderation",
+    "n",
+    "output_compression",
+    "output_format",
+    "partial_images",
+    "quality",
+    "response_format",
+    "size",
+    "stream",
+    "style",
+    "user",
+)
+_TRANSCRIPTIONS_METADATA_KEYS = (
+    "chunking_strategy",
+    "include",
+    "known_speaker_names",
+    "known_speaker_references",
+    "language",
+    "model",
+    "prompt",
+    "response_format",
+    "stream",
+    "temperature",
+    "timestamp_granularities",
+)
+_TRANSLATIONS_METADATA_KEYS = (
+    "model",
+    "prompt",
+    "response_format",
+    "temperature",
+)
+_FUNCTION_TOOL_KEYS = ("name", "description", "parameters", "strict")
+_MCP_TOOL_KEYS = (
+    "allowed_callers",
+    "allowed_tools",
+    "connector_id",
+    "defer_loading",
+    "require_approval",
+    "server_description",
+    "server_label",
+    "server_url",
+    "tunnel_id",
+    "type",
+)
+
 
 class NamedWrapper:
     def __init__(self, wrapped: Any):
@@ -96,6 +233,71 @@ def _extract_moderation_metadata(response: dict[str, Any]) -> dict[str, Any]:
     if "moderation" in response and response.get("moderation") is not None:
         return {"moderation": response.get("moderation")}
     return {}
+
+
+def _normalize_function_tool(tool: Any) -> dict[str, Any] | None:
+    if not isinstance(tool, dict):
+        return None
+    function = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+    name = function.get("name")
+    if not isinstance(name, str):
+        return None
+
+    normalized_function = clean_nones({key: function.get(key) for key in _FUNCTION_TOOL_KEYS})
+    return {"type": "function", "function": normalized_function}
+
+
+def _normalize_tool_definition(tool: Any) -> dict[str, Any] | None:
+    if not isinstance(tool, dict):
+        return None
+    tool_type = tool.get("type")
+    if tool_type == "function":
+        return _normalize_function_tool(tool)
+    if tool_type == "mcp":
+        return clean_nones({key: tool.get(key) for key in _MCP_TOOL_KEYS})
+
+    normalized = clean_nones({key: value for key, value in tool.items() if isinstance(key, str) and key != "tools"})
+    nested_tools = _normalize_tools(tool.get("tools"))
+    if nested_tools:
+        normalized["tools"] = nested_tools
+    return normalized or None
+
+
+def _normalize_tools(tools: Any) -> list[dict[str, Any]]:
+    if not isinstance(tools, (list, tuple)):
+        return []
+    return [normalized for tool in tools if (normalized := _normalize_tool_definition(tool)) is not None]
+
+
+def _normalize_tool_choice(tool_choice: Any) -> Any:
+    if not isinstance(tool_choice, dict) or tool_choice.get("type") != "function":
+        return tool_choice
+    if isinstance(tool_choice.get("function"), dict):
+        return tool_choice
+    name = tool_choice.get("name")
+    if isinstance(name, str):
+        return {"type": "function", "function": {"name": name}}
+    return tool_choice
+
+
+def _build_request_metadata(params: dict[str, Any], allowlist: tuple[str, ...]) -> dict[str, Any]:
+    metadata = {key: params[key] for key in allowlist if params.get(key) is not None}
+    metadata["provider"] = "openai"
+
+    tools = _normalize_tools(params.get("tools"))
+    legacy_functions = params.get("functions")
+    if isinstance(legacy_functions, (list, tuple)):
+        tools.extend(
+            normalized
+            for function in legacy_functions
+            if (normalized := _normalize_function_tool(function)) is not None
+        )
+    if tools:
+        metadata["tools"] = tools
+
+    if "tool_choice" in metadata:
+        metadata["tool_choice"] = _normalize_tool_choice(metadata["tool_choice"])
+    return metadata
 
 
 def _raw_response_requested(kwargs: dict[str, Any]) -> bool:
@@ -532,8 +734,8 @@ class ChatCompletionWrapper:
             if should_end:
                 span.end()
 
-    @classmethod
-    def _parse_params(cls, params: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _parse_params(params: dict[str, Any]) -> dict[str, Any]:
         # First, destructively remove span_info
         ret = params.pop("span_info", {})
 
@@ -548,7 +750,7 @@ class ChatCompletionWrapper:
             ret,
             {
                 "input": processed_input,
-                "metadata": {**params, "provider": "openai"},
+                "metadata": _build_request_metadata(params, _CHAT_METADATA_KEYS),
             },
         )
 
@@ -1099,8 +1301,8 @@ class ResponseWrapper:
             if should_end:
                 span.end()
 
-    @classmethod
-    def _parse_params(cls, params: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _parse_params(params: dict[str, Any]) -> dict[str, Any]:
         # First, destructively remove span_info
         ret = params.pop("span_info", {})
 
@@ -1115,7 +1317,7 @@ class ResponseWrapper:
             ret,
             {
                 "input": processed_input,
-                "metadata": {**params, "provider": "openai"},
+                "metadata": _build_request_metadata(params, _RESPONSES_METADATA_KEYS),
             },
         )
 
@@ -1304,6 +1506,20 @@ def _extract_images_output(response: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _parse_input_params(params: dict[str, Any], metadata_keys: tuple[str, ...]) -> dict[str, Any]:
+    ret = params.pop("span_info", {})
+    params = prettify_params(params)
+    input_data = params.pop("input", None)
+    processed_input = _process_attachments_in_input(input_data)
+    return merge_dicts(
+        ret,
+        {
+            "input": processed_input,
+            "metadata": _build_request_metadata(params, metadata_keys),
+        },
+    )
+
+
 class BaseWrapper(abc.ABC):
     def __init__(self, create_fn: Callable[..., Any] | None, acreate_fn: Callable[..., Any] | None, name: str):
         self._create_fn = create_fn
@@ -1350,24 +1566,11 @@ class BaseWrapper(abc.ABC):
             self.process_output(log_response, span)
             return raw_response
 
-    @classmethod
-    def _parse_params(cls, params: dict[str, Any]) -> dict[str, Any]:
-        # First, destructively remove span_info
-        ret = params.pop("span_info", {})
-
-        params = prettify_params(params)
-        input_data = params.pop("input", None)
-
-        # Process attachments in input (convert data URLs to Attachment objects)
-        processed_input = _process_attachments_in_input(input_data)
-
-        return merge_dicts(
-            ret,
-            {
-                "input": processed_input,
-                "metadata": {**params, "provider": "openai"},
-            },
-        )
+    @staticmethod
+    @abc.abstractmethod
+    def _parse_params(params: dict[str, Any]) -> dict[str, Any]:
+        """Shape endpoint request parameters for tracing."""
+        raise NotImplementedError
 
 
 class _ImageBaseWrapper(BaseWrapper):
@@ -1417,8 +1620,8 @@ class _ImageBaseWrapper(BaseWrapper):
         output = _extract_images_output(response) if isinstance(response, dict) else response
         span.log(output=output)
 
-    @classmethod
-    def _parse_params(cls, params: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _parse_params(params: dict[str, Any]) -> dict[str, Any]:
         ret = params.pop("span_info", {})
         params = prettify_params(params)
         prompt = params.pop("prompt", None)
@@ -1437,7 +1640,7 @@ class _ImageBaseWrapper(BaseWrapper):
             ret,
             {
                 "input": prompt if (prompt is not None and len(input_data) == 1) else (input_data or None),
-                "metadata": {**params, "provider": "openai"},
+                "metadata": _build_request_metadata(params, _IMAGES_METADATA_KEYS),
             },
         )
 
@@ -1461,6 +1664,10 @@ class EmbeddingWrapper(BaseWrapper):
     def __init__(self, create_fn: Callable[..., Any] | None, acreate_fn: Callable[..., Any] | None):
         super().__init__(create_fn, acreate_fn, "Embedding")
 
+    @staticmethod
+    def _parse_params(params: dict[str, Any]) -> dict[str, Any]:
+        return _parse_input_params(params, _EMBEDDINGS_METADATA_KEYS)
+
     def process_output(self, response: dict[str, Any], span: Span):
         usage = response.get("usage")
         metrics = _parse_metrics_from_usage(usage)
@@ -1476,6 +1683,10 @@ class ModerationWrapper(BaseWrapper):
     def __init__(self, create_fn: Callable[..., Any] | None, acreate_fn: Callable[..., Any] | None):
         super().__init__(create_fn, acreate_fn, "Moderation")
 
+    @staticmethod
+    def _parse_params(params: dict[str, Any]) -> dict[str, Any]:
+        return _parse_input_params(params, _MODERATIONS_METADATA_KEYS)
+
     def process_output(self, response: Any, span: Span):
         span.log(
             output=response["results"],
@@ -1486,28 +1697,30 @@ class SpeechWrapper(BaseWrapper):
     def __init__(self, create_fn: Callable[..., Any] | None, acreate_fn: Callable[..., Any] | None):
         super().__init__(create_fn, acreate_fn, "Speech")
 
+    @staticmethod
+    def _parse_params(params: dict[str, Any]) -> dict[str, Any]:
+        return _parse_input_params(params, _SPEECH_METADATA_KEYS)
+
     def process_output(self, response: Any, span: Span):
         span.log(output=_extract_audio_output(response, prefix="generated_speech"))
 
 
+def _parse_audio_file_params(params: dict[str, Any], metadata_keys: tuple[str, ...]) -> dict[str, Any]:
+    ret = params.pop("span_info", {})
+    params = prettify_params(params)
+    file_input = _materialize_logged_file_input(params.pop("file", None))
+    input_data = {"file": file_input} if file_input is not None else None
+    return merge_dicts(
+        ret,
+        {
+            "input": input_data,
+            "metadata": _build_request_metadata(params, metadata_keys),
+        },
+    )
+
+
 class _AudioFileWrapper(BaseWrapper):
     """Base for transcription/translation wrappers that accept audio file input."""
-
-    @classmethod
-    def _parse_params(cls, params: dict[str, Any]) -> dict[str, Any]:
-        ret = params.pop("span_info", {})
-        params = prettify_params(params)
-        # Remove the file object after prettifying — prettify_params already
-        # made a copy so the original kwargs (used by the API call) are preserved.
-        file_input = _materialize_logged_file_input(params.pop("file", None))
-        input_data = {"file": file_input} if file_input is not None else None
-        return merge_dicts(
-            ret,
-            {
-                "input": input_data,
-                "metadata": {**params, "provider": "openai"},
-            },
-        )
 
     @staticmethod
     def _extract_text(response: Any) -> str | None:
@@ -1521,6 +1734,10 @@ class _AudioFileWrapper(BaseWrapper):
 class TranscriptionWrapper(_AudioFileWrapper):
     def __init__(self, create_fn: Callable[..., Any] | None, acreate_fn: Callable[..., Any] | None):
         super().__init__(create_fn, acreate_fn, "Transcription")
+
+    @staticmethod
+    def _parse_params(params: dict[str, Any]) -> dict[str, Any]:
+        return _parse_audio_file_params(params, _TRANSCRIPTIONS_METADATA_KEYS)
 
     @staticmethod
     def _stream_event_type(event: Any) -> str | None:
@@ -1705,6 +1922,10 @@ class TranscriptionWrapper(_AudioFileWrapper):
 class TranslationWrapper(_AudioFileWrapper):
     def __init__(self, create_fn: Callable[..., Any] | None, acreate_fn: Callable[..., Any] | None):
         super().__init__(create_fn, acreate_fn, "Translation")
+
+    @staticmethod
+    def _parse_params(params: dict[str, Any]) -> dict[str, Any]:
+        return _parse_audio_file_params(params, _TRANSLATIONS_METADATA_KEYS)
 
     def process_output(self, response: Any, span: Span):
         span.log(output=self._extract_text(response))

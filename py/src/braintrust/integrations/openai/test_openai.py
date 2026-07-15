@@ -14,6 +14,9 @@ from braintrust.integrations.openai import OpenAIIntegration
 from braintrust.integrations.openai.tracing import (
     RAW_RESPONSE_HEADER,
     ChatCompletionWrapper,
+    ResponseWrapper,
+    TranscriptionWrapper,
+    TranslationWrapper,
     _materialize_logged_file_input,
     _process_attachments_in_chat_output,
 )
@@ -631,7 +634,7 @@ def test_openai_chat_stream_helper_sync(memory_logger):
         metrics = span["metrics"]
         assert_metrics_are_valid(metrics, start, end)
         assert span["metadata"]["stream"] == True
-        assert span["metadata"]["extra_headers"]["X-Stainless-Helper-Method"] == "chat.completions.stream"
+        assert "extra_headers" not in span["metadata"]
         assert TEST_MODEL in span["metadata"]["model"]
         assert span["metadata"]["provider"] == "openai"
         assert TEST_PROMPT in str(span["input"])
@@ -1179,7 +1182,7 @@ async def test_openai_chat_stream_helper_async(memory_logger):
         metrics = span["metrics"]
         assert_metrics_are_valid(metrics, start, end)
         assert span["metadata"]["stream"] == True
-        assert span["metadata"]["extra_headers"]["X-Stainless-Helper-Method"] == "chat.completions.stream"
+        assert "extra_headers" not in span["metadata"]
         assert TEST_MODEL in span["metadata"]["model"]
         assert span["metadata"]["provider"] == "openai"
         assert TEST_PROMPT in str(span["input"])
@@ -1595,6 +1598,159 @@ async def test_openai_async_parallel_requests(memory_logger):
         # assert span["metadata"]["provider"] == "openai"
         assert prompts[i] in str(span["input"])
         assert_metrics_are_valid(span["metrics"])
+
+
+@pytest.mark.parametrize(
+    ("parse_params", "input_key", "input_value"),
+    [
+        (ChatCompletionWrapper._parse_params, "messages", [{"role": "user", "content": TEST_PROMPT}]),
+        (ResponseWrapper._parse_params, "input", TEST_PROMPT),
+    ],
+)
+def test_openai_request_metadata_uses_allowlist(parse_params, input_key, input_value):
+    secret = "braintrust-secret-sentinel"
+    traced_params = parse_params(
+        {
+            input_key: input_value,
+            "model": TEST_MODEL,
+            "temperature": 0.5,
+            "extra_headers": {
+                "Authorization": f"Bearer {secret}",
+                "x-api-key": secret,
+                "X-Stainless-Helper-Method": "responses.stream",
+            },
+            "tools": [
+                {
+                    "type": "mcp",
+                    "server_label": "example",
+                    "server_url": "https://example.com/mcp",
+                    "authorization": secret,
+                    "headers": {"x-api-key": secret},
+                    "future_auth": secret,
+                }
+            ],
+            "extra_body": {"api_key": secret},
+            "extra_query": {"api_key": secret},
+            "unknown_option": secret,
+        }
+    )
+
+    assert traced_params["input"] == input_value
+    assert traced_params["metadata"] == {
+        "model": TEST_MODEL,
+        "provider": "openai",
+        "temperature": 0.5,
+        "tools": [
+            {
+                "type": "mcp",
+                "server_label": "example",
+                "server_url": "https://example.com/mcp",
+            }
+        ],
+    }
+    assert secret not in str(traced_params)
+
+
+def test_openai_responses_function_tools_use_chat_completions_shape():
+    function = {
+        "name": "get_weather",
+        "description": "Get the weather for a location.",
+        "parameters": {
+            "type": "object",
+            "properties": {"location": {"type": "string"}},
+            "required": ["location"],
+        },
+        "strict": False,
+    }
+    traced_params = ResponseWrapper._parse_params(
+        {
+            "input": TEST_PROMPT,
+            "model": TEST_MODEL,
+            "tool_choice": {"type": "function", "name": "get_weather"},
+            "tools": [{"type": "function", **function}],
+        }
+    )
+
+    assert traced_params["metadata"]["tools"] == [{"type": "function", "function": function}]
+    assert traced_params["metadata"]["tools"][0]["function"]["parameters"] is function["parameters"]
+    assert traced_params["metadata"]["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "get_weather"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("parse_params", "input_key", "input_value", "supported_options"),
+    [
+        (
+            ChatCompletionWrapper._parse_params,
+            "messages",
+            [{"role": "user", "content": TEST_PROMPT}],
+            {
+                "metadata": {"customer_id": "customer-123"},
+                "prediction": {"type": "content", "content": "A predicted response"},
+            },
+        ),
+        (
+            ResponseWrapper._parse_params,
+            "input",
+            TEST_PROMPT,
+            {
+                "metadata": {"customer_id": "customer-123"},
+                "previous_response_id": "resp_123",
+                "prompt": {"id": "pmpt_123", "version": "1", "variables": {"city": "Paris"}},
+            },
+        ),
+    ],
+)
+def test_openai_surface_metadata_allowlists_preserve_supported_options(
+    parse_params, input_key, input_value, supported_options
+):
+    traced_params = parse_params({input_key: input_value, "model": TEST_MODEL, **supported_options})
+    assert traced_params["metadata"] == {
+        "model": TEST_MODEL,
+        "provider": "openai",
+        **supported_options,
+    }
+
+
+@pytest.mark.parametrize("wrapper", [TranscriptionWrapper, TranslationWrapper])
+def test_openai_audio_prompt_is_recorded_as_metadata(wrapper):
+    traced_params = wrapper._parse_params(
+        {
+            "file": "file-123",
+            "model": "whisper-1",
+            "prompt": "Use Braintrust product terminology.",
+            "temperature": 0,
+        }
+    )
+
+    assert traced_params["input"] == {"file": "file-123"}
+    assert traced_params["metadata"] == {
+        "model": "whisper-1",
+        "prompt": "Use Braintrust product terminology.",
+        "provider": "openai",
+        "temperature": 0,
+    }
+
+
+def test_openai_transcription_speaker_references_are_recorded_as_metadata():
+    traced_params = TranscriptionWrapper._parse_params(
+        {
+            "file": "file-123",
+            "known_speaker_names": ["Alice"],
+            "known_speaker_references": ["file-456"],
+            "model": "gpt-4o-transcribe-diarize",
+        }
+    )
+
+    assert traced_params["input"] == {"file": "file-123"}
+    assert traced_params["metadata"] == {
+        "known_speaker_names": ["Alice"],
+        "known_speaker_references": ["file-456"],
+        "model": "gpt-4o-transcribe-diarize",
+        "provider": "openai",
+    }
 
 
 @pytest.mark.vcr
@@ -2750,7 +2906,7 @@ class TestOpenAIIntegrationSetupSpans:
         span = spans[0]
         assert_metrics_are_valid(span["metrics"], start, end)
         assert span["metadata"]["stream"] == True
-        assert span["metadata"]["extra_headers"]["X-Stainless-Helper-Method"] == "chat.completions.stream"
+        assert "extra_headers" not in span["metadata"]
         assert span["metadata"]["provider"] == "openai"
         assert TEST_MODEL in span["metadata"]["model"]
         assert TEST_PROMPT in str(span["input"])
